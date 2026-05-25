@@ -1,0 +1,135 @@
+# Production stack on a single VPS (2 vCPU / 8 GB RAM target).
+#
+# Layout:
+#   caddy   → reverse proxy + auto TLS for genvid.motekreatif.com → web:3015
+#   web     → Next.js standalone (apps/web/Dockerfile)
+#   worker  → BullMQ consumer + FFmpeg (apps/worker/Dockerfile)
+#   db      → Postgres 16 (data volume)
+#   redis   → Redis 7 (data volume)
+#
+# All services join a private "internal" network. Only Caddy publishes ports 80/443.
+#
+# Memory limits chosen to keep total under ~7 GB even under FFmpeg burst:
+#   web 1.0 GB | worker 2.5 GB | db 1.0 GB | redis 0.3 GB | caddy 0.2 GB | OS ~2 GB
+
+name: genvid
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [internal]
+    depends_on:
+      web:
+        condition: service_healthy
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  web:
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+    image: genvid-web:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      APP_PORT: 3015
+      HOSTNAME: 0.0.0.0
+      PORT: 3015
+    networks: [internal]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3015/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  worker:
+    build:
+      context: ..
+      dockerfile: apps/worker/Dockerfile
+    image: genvid-worker:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      WEB_INTERNAL_URL: http://web:3015
+      WORKER_CONCURRENCY: 1   # FFmpeg uses ~1.5 vCPU per job — keep at 1
+    networks: [internal]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_started
+    mem_limit: 2560m
+    tmpfs:
+      - /tmp:size=8g,mode=1777   # aggressive /tmp churn during FFmpeg
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'node .*dist/index.js' >/dev/null"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-genvid}
+      POSTGRES_USER: ${POSTGRES_USER:-genvid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks: [internal]
+    mem_limit: 1g
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-genvid} -d ${POSTGRES_DB:-genvid}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis_data:/data
+    networks: [internal]
+    mem_limit: 320m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  db_data:
+  redis_data:
+  caddy_data:
+  caddy_config:
